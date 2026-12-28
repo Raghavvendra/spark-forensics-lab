@@ -1,37 +1,62 @@
-# First real run: skew experiment
+# Join skew in Stage 2
 
-Environment: Spark 4.2.0, Java 21, Python 3.12, `local[4]`, 1M fact rows (800k on one
-hot key), 100k dimension rows, 32 shuffle partitions, broadcast and AQE off.
+I ran a local join with Spark 4.2.0, Java 21 and Python 3.12 on four worker threads. I disabled broadcast joins and adaptive execution. The recorded plan showed a `SortMergeJoin` with `Exchange hashpartitioning(key, 32)` on both sides.
 
-## Plan check (before trusting anything)
-`SortMergeJoin`, with `Exchange hashpartitioning(key, 32)` on both sides. The join is
-the intended one. Output verified: 1,000,000 rows written, as expected.
+The [generator](../experiments/01_skew_workload.py) assigns key zero to the first 800,000 fact rows. The modulo expression assigns it to two more IDs, 800,000 and 900,000. That gives **800,002 of 1,000,000 fact rows** the same key.
 
-## What the analyzer reported for the join stage (stage 2, 32 tasks)
-| Signal | Run A | Run B | Run C |
-|---|---|---|---|
-| Largest task's share of shuffle bytes | 0.66 | 0.66 | 0.66 |
-| Largest task's share of shuffle records | 0.736 | 0.736 | 0.736 |
-| vs. uniform share (1/32) | 21.1x | 21.1x | 21.1x |
-| Max task time / median | 4.66 | 5.25 | 6.80 |
-| Spill | 0 | 0 | 0 |
+The dimension has 100,000 distinct keys. Both inputs contribute to the 1,100,000 shuffle records. The expected join output is 1,000,000 rows because each fact has one matching dimension row. The script prints that expectation. Verifying the output requires reading the written data.
 
-The hot task read about 6.7 MB and 809k records; typical tasks read about 0.1 MB and
-about 10k records.
+## Which task read the most data?
 
-## What this does and does not show
-- Byte and record shares are identical across runs (deterministic); the timing ratio ranged from 4.7 to 6.8.
-  Trust the shuffle share more than the timing ratio.
-- The hot task holds about 74% of rows but 66% of bytes: identical keys compress
-  well in shuffle files, so bytes understate the row skew. `Total Records Read` is in
-  the log and is a better skew signal. The analyzer now uses it (23.6x uniform here vs 21.1x for bytes).
-- Absolute times are tiny (about 2 s), so max/median is only just above the 3.0
-  threshold. Scale the data up before judging the threshold.
-- One machine, one query, three runs. This is evidence the analyzer works on a real log,
-  not a performance claim.
+The [saved Stage 2 events](../tests/fixtures/real_skew_stage2.jsonl) contain 32 successful tasks. Here are the five longest, ordered by duration and then task ID.
 
-## Two things the real log taught us that the tests could not
-1. Spark 4.x writes a rolling, zstd-compressed log *directory* by default; the parser
-   crashed on it. The parser now reads directories and zstd; the workload also turns
-   both off so the log is a plain greppable file.
-2. Real shuffle fields are `Remote Bytes Read` and `Local Bytes Read` (confirmed).
+| Task ID | Duration (ms) | Shuffle records | Shuffle bytes |
+|---:|---:|---:|---:|
+| 8 | 1,992 | 9,486 | 112,573 |
+| 9 | 1,992 | 9,462 | 112,470 |
+| 11 | 1,992 | 9,417 | 112,078 |
+| 10 | 1,988 | 9,426 | 112,301 |
+| 37 | 1,353 | 809,447 | 6,701,597 |
+
+Task 37 read 809,447 of 1,100,000 records and 6,701,597 of 10,159,003 bytes. With 32 equal partitions, each would read 3.125% of the total. Task 37 read **23.55 times** that share by record count and **21.11 times** by bytes.
+
+The median task took 379.5 ms. The longest tasks took 5.25 times the median, while task 37 took 3.57 times the median. The analyzer calculates the two maxima independently. Its stage-level flag cannot tell us why tasks 8, 9 and 11 took longest. No task reported memory or disk spill.
+
+## Recalculate the task breakdown
+
+Run from the repository root. The first column is the Spark task ID, which differs from the partition index.
+
+```bash
+PYTHONPATH=src python3 - <<'PY'
+from pathlib import Path
+from statistics import median
+from spark_forensics.eventlog import parse_event_log
+
+stage, = parse_event_log(Path("tests/fixtures/real_skew_stage2.jsonl"))
+tasks = stage.tasks
+ordered = sorted(tasks, key=lambda t: (-t.duration_ms, t.task_id))
+for task in ordered[:5]:
+    print(task.task_id, task.duration_ms, task.shuffle_read_records, task.shuffle_read_bytes)
+
+for field in ("shuffle_read_records", "shuffle_read_bytes"):
+    values = [getattr(t, field) for t in tasks]
+    largest = max(tasks, key=lambda t: getattr(t, field))
+    share = max(values) / sum(values)
+    print(field, "task", largest.task_id, "total", sum(values), "median", median(values),
+          f"share {share:.1%}", f"relative to equal share {share * len(tasks):.2f}x")
+print("median ms", median(t.duration_ms for t in tasks))
+print("tasks with spill", sum(bool(t.spill_memory_bytes or t.spill_disk_bytes) for t in tasks))
+PY
+```
+
+## Repeatability
+
+The original run notes recorded three trials. Only one stage excerpt is available for independent recalculation. Its rounded values match trial B.
+
+| Trial | Largest record share | Largest byte share | Longest / median duration | Spill |
+|---|---:|---:|---:|---:|
+| A | 73.6% | 66% | 4.66× | 0 |
+| B | 73.6% | 66% | 5.25× | 0 |
+| C | 73.6% | 66% | 6.80× | 0 |
+
+The rounded shares were stable across trials. Timing varied enough that I would use shuffle distribution to assess any [change to the join strategy](experiment-02.md) alongside runtime and output equality.

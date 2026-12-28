@@ -1,39 +1,32 @@
 # Spark Forensics Lab
 
-I am using this repository to understand why Spark jobs become slow.
+**Would sorting tasks by duration reveal the most skewed partition?** I tested this with a Spark sort-merge join and inspected the event log one task at a time.
 
-The method is simple: create a workload with a known problem, capture the Spark event log, inspect task-level metrics, and use the evidence to form a diagnosis.
+In the saved run, **task 37 read 73.6% of the shuffle records and ranked fifth by duration**. Three other tasks tied for the longest time. Each read less than 1% of the records.
 
-## Current experiment: join skew
+| Stage 2 · 32 tasks | Shuffle records | Shuffle bytes | Duration |
+|---|---:|---:|---:|
+| Median across tasks | 9,370.5 | 111,429.5 | 379.5 ms |
+| Task 37 | 809,447 | 6,701,597 | 1,353 ms |
+| Task 8, one of the three longest | 9,486 | 112,573 | 1,992 ms |
 
-The first experiment creates an intentionally uneven join workload. The objective is to see how skew appears in Spark execution rather than judging the job only by total runtime.
+The join had a clear imbalance in shuffle reads. The timing alone would have led me to investigate a different partition.
 
-The forensic analysis looks at:
+## Reproduce the finding
 
-- task duration
-- shuffle read
-- shuffle records
-- spill
-- JVM GC time
+Run this from the repository root with Python 3.10 or newer. The saved log needs only the standard library.
 
-The analyzer then applies simple signals to identify likely bottlenecks.
-
-## Comparison
-
-The same logical workload can be compared under different execution strategies, such as Adaptive Query Execution and salting. The important rule is to keep the data and query semantics equivalent so that the comparison is meaningful.
-
-## Repository structure
-
-```text
-src/                     event-log parser and diagnosis logic
-experiments/             reproducible Spark workloads
-tests/                   parser and diagnosis tests
-docs/                    reasoning, experiment notes, and runbooks
-evidence/                screenshots and measured outputs
+```bash
+PYTHONPATH=src python3 -m spark_forensics.eventlog_cli \
+  tests/fixtures/real_skew_stage2.jsonl --stage-id 2
 ```
 
-## How to read this project
+The analyzer reports `DATA_SKEW` for the stage. The [task breakdown](docs/first-real-run.md) shows how to identify the largest reader and the longest tasks independently.
 
-Start with `docs/01-project-overview.md`, then `docs/02-forensic-method.md`, and finally the experiment note for the workload you want to investigate.
+## How it works
 
-This repository records what was actually observed. No benchmark result is claimed until the workload has been executed and the evidence has been saved.
+The [parser](src/spark_forensics/eventlog.py) reconstructs task metrics from Spark listener events. The [diagnostic rules](src/spark_forensics/diagnose.py) check shuffle imbalance, spill and JVM garbage collection. I use the results to choose a stage, then compare its task metrics with the join strategy in the physical plan.
+
+- [Run the tests or generate a new event log](docs/05-runbook.md)
+- [Compare adaptive execution and key salting](docs/experiment-02.md)
+- [Inspect the saved fixtures and their provenance](tests/fixtures/README.md)
